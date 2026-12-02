@@ -444,6 +444,24 @@ anira_status ANIRA_CALL anira_contract_hard_set_latency(anira_contract* contract
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 
+// Whether the handle is a prepared handler, whether the names resolve and whether the two
+// sessions can be linked is the downstream's prepare's question: a contract knows no handler.
+anira_status ANIRA_CALL anira_contract_hard_set_upstream(anira_contract* contract,
+                                                         const anira_handler* upstream,
+                                                         const char* upstream_output,
+                                                         const char* input) ANIRA_NOEXCEPT try {
+    if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
+    if (upstream != nullptr && (!non_empty(upstream_output) || !non_empty(input))) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    hard->m_upstream = upstream;
+    hard->m_upstream_output = upstream != nullptr ? upstream_output : "";
+    hard->m_upstream_input = upstream != nullptr ? input : "";
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
 anira_status ANIRA_CALL anira_contract_async_set_deadline(anira_contract* contract,
                                                           double deadline_ms) ANIRA_NOEXCEPT try {
     if (contract == nullptr) { return ANIRA_ERROR_INVALID_ARGUMENT; }
@@ -1479,6 +1497,22 @@ anira_status ANIRA_CALL anira_contract_hard_latency(const anira_contract* contra
     const auto entry = std::next(hard->m_latencies.begin(), index);
     *canonical = entry->first.c_str();
     *samples = entry->second;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
+
+anira_status ANIRA_CALL anira_contract_hard_upstream(const anira_contract* contract,
+                                                     const anira_handler** upstream,
+                                                     const char** upstream_output,
+                                                     const char** input) ANIRA_NOEXCEPT try {
+    if (contract == nullptr || upstream == nullptr || upstream_output == nullptr ||
+        input == nullptr) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    const anira::capi::HardContract* hard = contract->hard();
+    if (hard == nullptr) { return ANIRA_ERROR_WRONG_CONTRACT; }
+    *upstream = hard->m_upstream;
+    *upstream_output = hard->m_upstream != nullptr ? hard->m_upstream_output.c_str() : nullptr;
+    *input = hard->m_upstream != nullptr ? hard->m_upstream_input.c_str() : nullptr;
     return ANIRA_OK;
 } catch (...) { return translate_exception(nullptr, __func__); }
 

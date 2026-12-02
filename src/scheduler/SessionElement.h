@@ -11,6 +11,7 @@
 #include <anira/abi/status.h>
 #include <anira/abi/tensor.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include "../utils/Semaphore.h"
 #include "ChunkStorage.h"
 #include "LatencyCalculator.h"
+#include "UpstreamLink.h"
 
 namespace anira {
 
@@ -363,6 +365,15 @@ public:
         /// The boundary every slot's buffer of this chunk starts on, in bytes.
         size_t alignment() const noexcept { return m_block.alignment(); }
 
+        /// A slot's buffer (empty for a State slot or a slot out of range): what an upstream link
+        /// copies out of an upstream chunk's output and into a downstream chunk's input.
+        std::span<std::byte> input_bytes(size_t slot) const noexcept {
+            return slot < m_input_bytes.size() ? m_input_bytes[slot] : std::span<std::byte>{};
+        }
+        std::span<std::byte> output_bytes(size_t slot) const noexcept {
+            return slot < m_output_bytes.size() ? m_output_bytes[slot] : std::span<std::byte>{};
+        }
+
         std::atomic<bool> m_free{true};  ///< Atomic flag indicating if this structure is available
                                          ///< for use
         anira::Semaphore m_done_semaphore{0};    ///< Semaphore for blocking wait on inference
@@ -407,6 +418,12 @@ public:
         // Plain field, synced by the queue handoffs like the stamps above (written before the
         // done signal, read after it).
         bool m_completed_as_zeros{false};
+        // The session's hop this chunk consumes (SessionElement::m_hops, counted from 1), and the
+        // upstream hop it waits for and receives (UpstreamLink::pair; 0: none). Stamped in
+        // Core::pre_process on the driving thread, stable for the dispatch's lifetime, synced by
+        // the gate and queue handoffs like the stamps above.
+        uint64_t m_hop{0};
+        uint64_t m_upstream_hop{0};
         // The hops dropped while this chunk was the youngest one not yet collected: no slot
         // was free for them (SessionElement::owe_fills). Their fill follows this chunk's
         // output into the receive rings, ahead of every later chunk. Driving thread only (set
@@ -675,6 +692,84 @@ public:
      * completion. Used when the global queue rejects a task, so the dropped inference still
      * yields (silent) output at its correct stream position and the struct is freed normally. */
     void complete_with_zeros(const std::shared_ptr<ThreadSafeStruct>& thread_safe_struct);
+
+    // --- Upstream links (anira_contract_hard_set_upstream) ---
+    // A downstream session's task runs after the upstream session's task of the paired hop has
+    // ended, and receives its bound output (UpstreamLink). Both sessions are exclusive and driven
+    // by one thread. The links are made and dropped on a control thread (Core::link_sessions,
+    // Core::unlink_session) and published through the atomic pointers below; every thread that
+    // follows one is inside a LinkReader of the session it read it from, and the unlink waits until
+    // no reader is left before it frees the link.
+
+    /// The hops the session consumed: every chunk pre_process formed and every hop the submission
+    /// dropped, counted from 1 on the driving thread and never reset. Atomic for its readers on
+    /// the same thread through the link of the other session; relaxed.
+    std::atomic<uint64_t> m_hops{0};
+    /// Downstream sessions of this one (as upstream), and the one upstream (as downstream).
+    static constexpr size_t k_max_downstream = 2;
+    std::array<std::atomic<UpstreamLink*>, k_max_downstream> m_downstream_links{};
+    std::atomic<UpstreamLink*> m_upstream_link{nullptr};
+    /// The link this session owns as downstream: control thread only (Core::link_sessions makes
+    /// it, Core::unlink_session frees it after the readers left).
+    std::unique_ptr<UpstreamLink> m_owned_link;
+    /// Threads inside a LinkReader of this session.
+    std::atomic<uint32_t> m_link_readers{0};
+    /// A downstream task the gate holder dequeued while its upstream hop had not ended: the head
+    /// of the pending queue, which has no peek. Read and written only by the holder of
+    /// m_stateful_dispatch_gate (and by the quiescent force_reset_dispatch_chain).
+    std::shared_ptr<ThreadSafeStruct> m_held_dispatch;
+
+    /// A section in which the thread may follow the session's link pointers. Entered before the
+    /// pointer is loaded (sequentially consistent: an unlink that stored nullptr and then saw no
+    /// reader cannot miss this one, which then loads nullptr).
+    class LinkReader {
+    public:
+        explicit LinkReader(SessionElement& session) noexcept : m_session(session) {
+            m_session.m_link_readers.fetch_add(1, std::memory_order_seq_cst);
+        }
+        ~LinkReader() { m_session.m_link_readers.fetch_sub(1, std::memory_order_release); }
+        LinkReader(const LinkReader&) = delete;
+        LinkReader& operator=(const LinkReader&) = delete;
+        LinkReader(LinkReader&&) = delete;
+        LinkReader& operator=(LinkReader&&) = delete;
+
+    private:
+        SessionElement& m_session;
+    };
+
+    /// Whether the session has a link of either kind (a relaxed look, no reader: a false answer
+    /// lets the real-time paths skip the reader section).
+    bool has_links() const noexcept;
+
+    /// The driving thread's step for a chunk it formed: counts the hop, stamps it on the chunk and,
+    /// with an upstream, the upstream hop it pairs with.
+    void stamp_hop(ThreadSafeStruct& chunk) noexcept;
+    /// The driving thread's step for a hop the submission dropped: counts it and records it void on
+    /// every downstream link.
+    void drop_linked_hop() noexcept;
+    /// The chunk's upstream hop ended without a result for the downstream sessions (the done signal
+    /// follows). Any thread that ends the chunk.
+    void record_void(const ThreadSafeStruct& chunk) noexcept;
+    /// The chunk's inference ran (a failed one zeroed its outputs): its bound output goes into
+    /// every downstream link, before the done signal. The inference thread.
+    void record_result(const ThreadSafeStruct& chunk) noexcept;
+    /// A reset of the session (driving thread, after the generation bump): every hop so far has
+    /// ended for the downstream sessions, and the pairing of hops starts over on every link.
+    void reset_links() noexcept;
+    /// The downstream sessions, for a dispatch attempt after an upstream task ended: calls
+    /// `kick(session)` for every one that is still alive, inside a reader section.
+    template <class Kick>
+    void for_each_downstream(Kick&& kick) {
+        if (!has_links()) { return; }
+        const LinkReader reader(*this);
+        for (std::atomic<UpstreamLink*>& slot : m_downstream_links) {
+            const UpstreamLink* link = slot.load(std::memory_order_seq_cst);
+            if (link == nullptr) { continue; }
+            if (const std::shared_ptr<SessionElement> downstream = link->m_downstream.lock()) {
+                kick(downstream);
+            }
+        }
+    }
 
     capi::ProcessorRunner& m_processor;  ///< The handler's processor runner: the four phases of
                                          ///< every chunk, and the port vectors of the rings

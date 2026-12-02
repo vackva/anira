@@ -137,6 +137,13 @@ Declaring the figure
 
 A host that needs another figure than the computed one declares it on the Hard contract, per streamed output and in samples of that output: ``anira_contract_hard_set_latency(contract, "audio_out", 4096)``, or ``"latencies": {"audio_out": 4096}`` in the contract file. The declared figure *replaces* everything above for that output (the buffer adaptation, the inference queue, the wait credit and the internal model latency): ``anira_handler_get_latency`` reports it, and the receive ring is primed to it: with the figure less the internal model latency in zeros, the model's own delay supplying the rest. Every output never named keeps its computed figure, and the synchronization above does not raise a declared one. A figure below the model's internal latency cannot be delivered and is ``ANIRA_ERROR_CONFIG`` at prepare, as is a name that is no streamed output. Declaring the same figure for every block size, or the figure of another stream, is how a host keeps its reported latency constant or aligns two streams.
 
+.. _latency-upstream:
+
+A handler after an upstream handler
+-----------------------------------
+
+A Hard contract may name an upstream handler (``anira_contract_hard_set_upstream(contract, upstream, "out", "in")``, ``anira::Hard::upstream``): this handler's inference of every hop runs after the upstream's inference of the same hop and receives one of its outputs in a Static input. Both handlers stream the same host blocks, one task of either per hop, and the host pushes the upstream first in every block. There is one deadline per run: under explicit budgets both contracts declare the run's budget :math:`T` (the time from the push to the downstream's finish, the upstream's inference included) and anira refuses unequal ones, so both handlers compute the latency above for the same :math:`T` and report the same figure for streams of the same geometry, which is the figure one handler running both models in one inference of :math:`T` would report. Under a measured budget the downstream is sized for the upstream session's :math:`T` plus its own figure; the upstream keeps its own, shorter latency (declare its outputs' latencies to align them). At the deadline the host gets every output that has finished, the upstream's on its own when the downstream is late, and the miss policy for the rest; a late upstream inference finishes all the same and its downstream inference runs after it, so the states of both models stay continuous. ``anira_handler_get_upstream`` reports the link, its slots and both budgets.
+
 Ring buffer sizes
 -----------------
 

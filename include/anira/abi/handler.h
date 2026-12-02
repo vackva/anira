@@ -403,6 +403,37 @@ typedef struct anira_plan_query {
 #define ANIRA_PLAN_QUERY_INIT ANIRA_INIT(anira_plan_query, sizeof(anira_plan_query), ANIRA_VARIANT_ANY, {sizeof(anira_backend_id), ANIRA_ENGINE_NONE, ANIRA_PROVIDER_NONE, NULL, NULL})
 
 /**
+ * @brief What the last anira_handler_prepare linked under the contract's upstream
+ * (anira_contract_hard_set_upstream), read by anira_handler_get_upstream. Tier 2,
+ * struct_size first: min(struct_size, sizeof(anira_upstream_info)) bytes are written.
+ */
+typedef struct anira_upstream_info {
+    uint32_t struct_size;  /**< sizeof(anira_upstream_info) of the caller's header. */
+    /**
+     * 1 while the link stands: from the end of the prepare that made it until either handler is
+     * prepared again, fails a prepare or is destroyed; 0 afterwards (the handler then runs
+     * unlinked, its bound input holding its Static value).
+     */
+    anira_bool linked;
+    uint32_t output_slot;  /**< The upstream's output slot the canonical name resolved to. */
+    uint32_t input_slot;  /**< This handler's input slot the canonical name resolved to. */
+    uint32_t reserved;  /**< 0. */
+    /**
+     * The budget the upstream's session is sized for, in milliseconds, at the link.
+     */
+    double upstream_budget_ms;
+    /**
+     * The budget this handler's session is sized for: the run's (the explicit budget both
+     * declare, or under a MEASURED budget the upstream's plus this handler's figure).
+     */
+    double budget_ms;
+} anira_upstream_info;
+/**
+ * @brief An empty row with its struct_size.
+ */
+#define ANIRA_UPSTREAM_INFO_INIT ANIRA_INIT(anira_upstream_info, sizeof(anira_upstream_info), 0, 0, 0, 0, 0.0, 0.0)
+
+/**
  * @brief Creates an empty pipeline. A pipeline holds exactly one inference stage
  * (anira_pipeline_add_inference) and at most one processor, the custom pre- and
  * post-processing (anira_pipeline_add_processor). Value-like: copied by
@@ -1367,6 +1398,22 @@ ANIRA_API uint32_t ANIRA_CALL anira_handler_get_latency(const anira_handler* han
 ANIRA_API anira_status ANIRA_CALL anira_handler_get_latencies(const anira_handler* handler,
                                                               uint32_t* count,
                                                               uint32_t* out) ANIRA_NOEXCEPT ANIRA_NONBLOCKING;
+
+/**
+ * @brief The upstream link of the handler's last prepare (anira_contract_hard_set_upstream):
+ * the two slots, the budgets and whether the link still stands.
+ * @param handler A prepared handler.
+ * @param out Receives the row; its struct_size set by the caller (ANIRA_UPSTREAM_INFO_INIT).
+ * @return ANIRA_OK; ANIRA_ERROR_NOT_FOUND when the contract of the last prepare named no
+ *         upstream; ANIRA_ERROR_NOT_PREPARED before a successful prepare;
+ *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, or a struct_size below the
+ *         record's head (struct_size and linked).
+ * @par Thread contract
+ * [main-thread & prepared]
+ * @since ABI 0.4
+ */
+ANIRA_API anira_status ANIRA_CALL anira_handler_get_upstream(const anira_handler* handler,
+                                                             anira_upstream_info* out) ANIRA_NOEXCEPT;
 
 /**
  * @brief Collects the completed inferences without waiting (running the post-processing of

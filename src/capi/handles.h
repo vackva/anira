@@ -144,6 +144,13 @@ struct HardContract {
     /// Resolved at prepare (validate), where a name that is no Streamed output and a figure
     /// below the spec's latency are ANIRA_ERROR_CONFIG; at most INT32_MAX.
     std::map<std::string, uint32_t> m_latencies;
+    /// The upstream (anira_contract_hard_set_upstream): the handler this contract's handler runs
+    /// after, and the canonical names of the bound upstream output and of this handler's bound
+    /// Static input. A handle and never a reference: read only at the prepare of the handler the
+    /// contract is given to, where the upstream must be a prepared handler. nullptr: none.
+    const anira_handler* m_upstream = nullptr;
+    std::string m_upstream_output;
+    std::string m_upstream_input;
 
     /// Whether the contract's warm-up runs a pass at prepare (Core::warm_up_plan):
     /// UNTIL_STABLE, or FIXED with at least one inference. NONE and FIXED 0 run none, which a

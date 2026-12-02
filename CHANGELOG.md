@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **C ABI, contract and handler (ABI 0.4, local change):** a handler can run after an upstream handler, hop for hop. `anira_contract_hard_set_upstream(contract, upstream, upstream_output, input)` names the upstream handler and binds one of its Streamed outputs to one Static input of this handler by canonical name (`anira_contract_hard_upstream` reads it back; C++ `anira::Upstream`, `anira::Hard::upstream`). The downstream's prepare checks the binding (both sessions exclusive, the same element count and dtype, the same host blocks, rate and anchor hop: one downstream task per upstream task; equal explicit budgets: one deadline per run) and links after its warm-up; every downstream task is dispatched only once the upstream's task of the same hop has ended, with that task's bound output copied into its bound input on the thread that releases it (zeros for an upstream hop that ended without an inference). Re-preparing or destroying either handler drops the link, in either order. `anira_handler_get_upstream` (`anira_upstream_info`, `ANIRA_UPSTREAM_INFO_INIT`; C++ `InferenceHandler::upstream()`) reports it. Scheduler: per-session hop counts, a per-link latch of the upstream's results written before each done signal, and one more release condition on the exclusive dispatch gate (`src/scheduler/UpstreamLink.h`). Docs: `latency.rst`, "A handler after an upstream handler".
+
 ## [v3.0.0-alpha.3] - 2026-11-06
 
 The Hard contract's defaults run: a measured budget and the `UNTIL_STABLE` warm-up pass, which times every plan at prepare, keeps the model's figure for later prepares and reports each plan's real-time factor and verdict (`anira_plan_info.rt_verdict`) for a host to act on ("Try nonetheless"). Model tensors run in any of the ten dtypes anira names, every built-in engine binds in place where its runtime accepts it, and the plan report states per slot and direction what the edge costs and who moves the bytes (ABI 0.3: 228 promised names, 4 draft, 12 Emscripten-only; `anira_check_abi` accepts the exact ABI version alone).

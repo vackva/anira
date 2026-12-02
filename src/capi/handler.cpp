@@ -60,6 +60,7 @@
 #include <mutex>
 #include <optional>
 #include <ratio>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2123,6 +2124,105 @@ std::vector<const char*> canonical_names(const std::vector<anira_tensor_spec>& s
     return names;
 }
 
+// The upstream of a contract (anira_contract_hard_set_upstream), resolved against the two
+// handlers: what the link is made of at the end of the prepare.
+struct UpstreamBinding {
+    const anira_handler* m_upstream = nullptr;  ///< nullptr: the contract names none
+    uint32_t m_output_slot = 0;
+    uint32_t m_input_slot = 0;
+    /// Added to this session's sizing budget: the upstream session's under a MEASURED budget of
+    /// this handler (the run's time is both figures), 0 under an explicit one (both declare the
+    /// run's budget).
+    double m_added_ms = 0.0;
+};
+
+// The upstream rules of prepare, before anything of the handler is touched: every refusal is
+// ANIRA_ERROR_CONFIG naming the field upstream.
+UpstreamBinding resolve_upstream(const anira_handler& handler,
+                                 const anira_model_config& model,
+                                 const anira::capi::Derived& derived,
+                                 const anira::capi::HardContract& hard) {
+    UpstreamBinding binding;
+    if (hard.m_upstream == nullptr) { return binding; }
+    const auto refuse = [](const std::string& why) {
+        throw StatusError(ANIRA_ERROR_CONFIG, "contract: upstream: " + why);
+    };
+    const anira_handler& upstream = *hard.m_upstream;
+    if (&upstream == &handler) { refuse("the upstream is this handler"); }
+    if (!upstream.m_runnable.load(std::memory_order_acquire) || upstream.m_manager == nullptr) {
+        refuse("the upstream handler is not prepared; prepare it before this one");
+    }
+    const anira::capi::HardContract* upstream_hard = upstream.m_contract.hard();
+    if (upstream_hard == nullptr) {
+        refuse("the upstream handler is not prepared under a Hard contract");
+    }
+    if (!derived.m_exclusive || !upstream.m_derived.m_exclusive) {
+        refuse(std::string(!derived.m_exclusive ? "this" : "the upstream") +
+               " handler's session is not session-exclusive (ANIRA_MODEL_STATEFUL or a declared "
+               "State pair); a link needs both");
+    }
+    // The bound output: a Streamed output of the upstream's variant, by canonical name.
+    const anira_model_config& upstream_model = upstream.m_pipeline.m_variants[0];
+    const auto find = [](const std::vector<anira_tensor_spec>& specs, const std::string& name) {
+        for (size_t slot = 0; slot < specs.size(); ++slot) {
+            if (specs[slot].m_name == name) { return static_cast<int64_t>(slot); }
+        }
+        return int64_t{-1};
+    };
+    const int64_t output = find(upstream_model.m_outputs, hard.m_upstream_output);
+    if (output < 0 || upstream.m_derived.m_outputs[static_cast<size_t>(output)].m_hop == 0) {
+        refuse("'" + hard.m_upstream_output + "' is no Streamed output of the upstream handler");
+    }
+    const int64_t input = find(model.m_inputs, hard.m_upstream_input);
+    if (input < 0 || !std::holds_alternative<anira::capi::StaticPort>(
+                         handler.m_input_ports[static_cast<size_t>(input)])) {
+        refuse("'" + hard.m_upstream_input + "' is no Static input of this handler");
+    }
+    const anira::capi::DerivedSpec& out_spec =
+        upstream.m_derived.m_outputs[static_cast<size_t>(output)];
+    const anira::capi::DerivedSpec& in_spec = derived.m_inputs[static_cast<size_t>(input)];
+    const auto elements = [](const anira::capi::DerivedSpec& spec) {
+        int64_t count = 1;
+        for (const int64_t extent : spec.m_dims) { count *= extent; }
+        return count;
+    };
+    if (out_spec.m_dtype != in_spec.m_dtype || elements(out_spec) != elements(in_spec)) {
+        refuse("'" + hard.m_upstream_output + "' (" + std::to_string(elements(out_spec)) +
+               " elements of dtype " + std::to_string(out_spec.m_dtype) + ") and '" +
+               hard.m_upstream_input + "' (" + std::to_string(elements(in_spec)) +
+               " elements of dtype " + std::to_string(in_spec.m_dtype) +
+               ") differ; one task of either must have the same elements and dtype");
+    }
+    // One downstream task per upstream task: the same host blocks and the same anchor hop.
+    const auto anchor_hop = [](const anira::capi::Derived& d) {
+        return d.m_anchor_is_input ? d.m_inputs[d.m_anchor_index].m_hop
+                                   : d.m_outputs[d.m_anchor_index].m_hop;
+    };
+    if (upstream_hard->m_host_block_min != hard.m_host_block_min ||
+        upstream_hard->m_host_block_max != hard.m_host_block_max ||
+        upstream_hard->m_host_rate != hard.m_host_rate ||
+        anchor_hop(upstream.m_derived) != anchor_hop(derived)) {
+        refuse(
+            "the upstream's host blocks, host rate or anchor hop differ from this handler's; a "
+            "link needs one task of this handler per task of the upstream (other ratios are not "
+            "linked in this version)");
+    }
+    // One deadline per run.
+    const double upstream_ms = upstream.m_manager->shared_session()->m_budget_ms;
+    if (hard.m_budget == ANIRA_BUDGET_EXPLICIT &&
+        upstream_hard->m_budget == ANIRA_BUDGET_EXPLICIT &&
+        std::abs(hard.m_budget_ms - upstream_hard->m_budget_ms) > 1e-9) {
+        refuse("the explicit budgets differ (" + std::to_string(upstream_hard->m_budget_ms) +
+               " ms upstream, " + std::to_string(hard.m_budget_ms) +
+               " ms here); both declare the run's budget");
+    }
+    binding.m_upstream = &upstream;
+    binding.m_output_slot = static_cast<uint32_t>(output);
+    binding.m_input_slot = static_cast<uint32_t>(input);
+    binding.m_added_ms = hard.m_budget == ANIRA_BUDGET_MEASURED ? upstream_ms : 0.0;
+    return binding;
+}
+
 // anira_handler_prepare's body, step by step; any throw leaves through the caller, which
 // unprepares the handler.
 void prepare_handler(anira_handler& handler, const anira_contract& contract) {
@@ -2157,6 +2257,7 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     const anira::RingDtypes ring_dtypes = anira::capi::ring_dtypes_of(snapshot, model);
     check_host_blocks(hard);
     check_miss_policy(hard, model, derived, ring_dtypes);
+    const UpstreamBinding upstream = resolve_upstream(handler, model, derived, hard);
     // The plans' providers against what their engines serve, as at create: a built-in
     // engine's runtime as the context reports it now (a context probed again since is seen
     // here), a custom engine's query as it answered at create (the query runs on the main
@@ -2188,6 +2289,8 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     // Quiescence: the previous session is released before the new one is built, and with it
     // the last reader of the previous snapshot and derivation.
     unprepare(handler);
+    handler.m_has_upstream = upstream.m_upstream != nullptr;
+    handler.m_upstream_info = ANIRA_UPSTREAM_INFO_INIT;
     // Declared state: the port survives the re-prepare, its value does not: the new session
     // starts at zeros (no chunk of the old session can touch it any more).
     zero_state_ports(handler);
@@ -2248,7 +2351,8 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
     anira::SessionElement& session = handler.m_manager->session();
     const anira::CustomLatencies latencies = anira::capi::latencies_of(prepared_contract, model);
     const auto size_session = [&](double budget_ms) {
-        handler.m_manager->set_budget(budget_ms);
+        // With an upstream under a MEASURED budget, the run's time: the upstream's and this one's.
+        handler.m_manager->set_budget(budget_ms + upstream.m_added_ms);
         handler.m_manager->prepare(latencies, ring_dtypes);
         // The session's structs exist now, and its rings are sized in their stream ports, and no
         // chunk exists: the processor binds to the session (the plan table included: what a ctx
@@ -2505,6 +2609,35 @@ void prepare_handler(anira_handler& handler, const anira_contract& contract) {
                           "the last prepare or reset",
                           suppressed);
     }
+    // The upstream link, after the warm-up pass (which runs unlinked) and once the session is
+    // sized for good: from here on every task waits for its upstream hop and receives its bound
+    // output (Core::link_sessions). The stream starts at the link: the next hop of either pairs
+    // with the next hop of the other.
+    if (upstream.m_upstream != nullptr) {
+        const std::shared_ptr<anira::SessionElement>& upstream_session =
+            upstream.m_upstream->m_manager->shared_session();
+        try {
+            anira::Core::link_sessions(upstream_session,
+                                       handler.m_manager->shared_session(),
+                                       upstream.m_output_slot,
+                                       upstream.m_input_slot);
+        } catch (const std::invalid_argument& e) {
+            throw StatusError(ANIRA_ERROR_CONFIG, std::string("contract: upstream: ") + e.what());
+        }
+        anira_upstream_info& info = handler.m_upstream_info;
+        info.output_slot = upstream.m_output_slot;
+        info.input_slot = upstream.m_input_slot;
+        info.upstream_budget_ms = upstream_session->m_budget_ms;
+        info.budget_ms = session.m_budget_ms;
+        ANIRA_LOG_INFO(anira::log_group::k_capi,
+                       "anira_handler_prepare: linked after an upstream handler: its output %u "
+                       "into input %u, upstream budget %.3f ms, run budget %.3f ms",
+                       info.output_slot,
+                       info.input_slot,
+                       info.upstream_budget_ms,
+                       info.budget_ms);
+    }
+
     // Every callback of this prepare returned and every plan has its prepared handle: the
     // Hard entries and reset run from here on (the getters answered since m_prepared above,
     // for the callbacks).
@@ -3497,6 +3630,28 @@ anira_status ANIRA_CALL anira_handler_get_latencies(const anira_handler* handler
     *count = total;
     return capacity < total ? ANIRA_INCOMPLETE : ANIRA_OK;
 }
+
+anira_status ANIRA_CALL anira_handler_get_upstream(const anira_handler* handler,
+                                                   anira_upstream_info* out) ANIRA_NOEXCEPT try {
+    const uint32_t head = offsetof(anira_upstream_info, output_slot);
+    if (handler == nullptr || out == nullptr || out->struct_size < head) {
+        return ANIRA_ERROR_INVALID_ARGUMENT;
+    }
+    if (!handler->m_prepared.load(std::memory_order_acquire)) { return ANIRA_ERROR_NOT_PREPARED; }
+    if (!handler->m_has_upstream) { return ANIRA_ERROR_NOT_FOUND; }
+    anira_upstream_info row = handler->m_upstream_info;
+    row.struct_size = sizeof(anira_upstream_info);
+    // Main thread: the link is made and dropped on main threads, under the lifecycle of the two
+    // handlers this caller does not overlap.
+    row.linked =
+        handler->m_manager->session().m_upstream_link.load(std::memory_order_acquire) != nullptr
+            ? 1U
+            : 0U;
+    const uint32_t size = out->struct_size;
+    std::memcpy(out, &row, std::min<size_t>(size, sizeof(anira_upstream_info)));
+    out->struct_size = size;
+    return ANIRA_OK;
+} catch (...) { return translate_exception(nullptr, __func__); }
 
 anira_status ANIRA_CALL anira_handler_get_available_samples(anira_handler* handler,
                                                             uint32_t slot,

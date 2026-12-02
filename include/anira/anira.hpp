@@ -937,6 +937,17 @@ private:
     std::chrono::nanoseconds m_value;
 };
 
+/// The upstream of a Hard contract (anira_contract_hard_set_upstream): the handler whose inference
+/// runs before this one's, hop for hop, and the binding of one of its Streamed outputs to one
+/// Static input of this handler, by canonical name. The handler is the C handle
+/// (InferenceHandler::native()), held and never owned: prepared before the contract's handler is,
+/// it may be destroyed in either order.
+struct Upstream {
+    const anira_handler* handler = nullptr;
+    std::string output;  ///< canonical name of a Streamed output of the upstream's model config
+    std::string input;   ///< canonical name of a Static input of this handler's model config
+};
+
 /// The real-time stream: host blocks, budget, warmup, miss policy, wait ratio.
 struct Hard {
     /// The host blocks: the smallest and largest block the host passes per call, in elements of
@@ -978,6 +989,10 @@ struct Hard {
     /// all, and every limit refuses an ANIRA_EDGE_UNKNOWN edge. std::nullopt, the default, is no
     /// limit: every edge, an unknown one included (the C value ANIRA_EDGE_UNKNOWN).
     std::optional<anira_edge_class> edge_cost{};
+    /// The handler this one runs after, and the binding of its output into this handler's input
+    /// (anira_contract_hard_set_upstream); std::nullopt, the default, is none. Not part of a
+    /// contract file: a handler cannot be serialised.
+    std::optional<Upstream> upstream{};
 };
 
 /// Jobs without a real-time deadline: the offline posture.
@@ -1044,6 +1059,13 @@ inline anira_contract* mint(const Hard& hard) {
         }
         check(anira_contract_set_edge_cost(contract, hard.edge_cost.value_or(ANIRA_EDGE_UNKNOWN)),
               "anira_contract_set_edge_cost");
+        if (hard.upstream.has_value()) {
+            check(anira_contract_hard_set_upstream(contract,
+                                                   hard.upstream->handler,
+                                                   hard.upstream->output.c_str(),
+                                                   hard.upstream->input.c_str()),
+                  "anira_contract_hard_set_upstream");
+        }
     } catch (...) {
         anira_contract_destroy(contract);
         throw;
@@ -1329,6 +1351,16 @@ public:
         if (const anira_edge_class limit = anira_contract_edge_cost(m_contract);
             limit != ANIRA_EDGE_UNKNOWN) {
             out.edge_cost = limit;
+        }
+        const anira_handler* upstream = nullptr;
+        const char* upstream_output = nullptr;
+        const char* upstream_input = nullptr;
+        detail::check(
+            anira_contract_hard_upstream(m_contract, &upstream, &upstream_output, &upstream_input),
+            "anira_contract_hard_upstream");
+        if (upstream != nullptr) {
+            out.upstream =
+                Upstream{.handler = upstream, .output = upstream_output, .input = upstream_input};
         }
         return out;
     }
@@ -4058,6 +4090,13 @@ public:
             return {};
         }
         return latencies;
+    }
+    /// anira_handler_get_upstream: the upstream link of the last prepare (Hard::upstream), or
+    /// std::nullopt when its contract named none or the handler is not prepared.
+    std::optional<anira_upstream_info> upstream() const {
+        anira_upstream_info info = ANIRA_UPSTREAM_INFO_INIT;
+        if (anira_handler_get_upstream(m_handler, &info) != ANIRA_OK) { return std::nullopt; }
+        return info;
     }
     /// anira_handler_get_available_samples: the samples waiting in one channel of an output
     /// ring (it collects finished inferences, hence non-const).

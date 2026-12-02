@@ -57,6 +57,7 @@ export interface AbiModule {
   _anira_contract_hard_set_wait_ratio(_0: number, _1: number): number
   _anira_contract_hard_set_ring_dtype(_0: number, _1: number, _2: number): number
   _anira_contract_hard_set_latency(_0: number, _1: number, _2: number): number
+  _anira_contract_hard_set_upstream(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_async_set_deadline(_0: number, _1: number): number
   _anira_contract_async_set_policy(_0: number, _1: number, _2: number, _3: number, _4: number, _5: number): number
   _anira_contract_set_edge_cost(_0: number, _1: number): number
@@ -151,6 +152,7 @@ export interface AbiModule {
   _anira_contract_hard_ring_dtype(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_hard_num_latencies(_0: number): number
   _anira_contract_hard_latency(_0: number, _1: number, _2: number, _3: number): number
+  _anira_contract_hard_upstream(_0: number, _1: number, _2: number, _3: number): number
   _anira_contract_edge_cost(_0: number): number
   _anira_context_config_threads(_0: number, _1: number, _2: number): number
   _anira_context_config_log(_0: number, _1: number): number
@@ -232,6 +234,7 @@ export interface AbiModule {
   _anira_handler_get_static_output(_0: number, _1: number, _2: number): number
   _anira_handler_get_latency(_0: number, _1: number): number
   _anira_handler_get_latencies(_0: number, _1: number, _2: number): number
+  _anira_handler_get_upstream(_0: number, _1: number): number
   _anira_handler_get_available_samples(_0: number, _1: number, _2: number, _3: number): number
   _anira_handler_reset(_0: number): void
   _anira_handler_rt_error(_0: number): number
@@ -1561,6 +1564,67 @@ export class AniraBindings {
         m,
         m._anira_contract_hard_set_latency(contract, canonical_, samples),
         'anira_contract_hard_set_latency'
+      )
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
+   * The upstream of a Hard contract: the handler whose inference runs before this one's,
+   * hop for hop, and the binding of one of its Streamed outputs to one Static input of
+   * this handler, by canonical name. A handler prepared under it (the downstream)
+   * dispatches each task only once the upstream's task of the same hop has ended, and
+   * anira copies that task's bound output into the task's bound input first, on the
+   * thread that lets the task go; a hop of the upstream that ended without an inference
+   * (completed as zeros, dropped, made stale by a reset) delivers zeros there, so data
+   * that must tell zeros from a result carries its own validity. The host never sets the
+   * bound input (a value it sets is overwritten) and pushes both handlers from one driver
+   * thread, the upstream first in every block. One deadline per run: under explicit
+   * budgets both contracts declare the run's budget (the time from the push to the
+   * downstream's finish, the upstream's time included), and anira refuses unequal ones;
+   * under a MEASURED budget the downstream is sized for the upstream session's budget
+   * plus its own figure. Checked at the downstream's anira_handler_prepare,
+   * ANIRA_ERROR_CONFIG naming the field upstream: an upstream that is this handler or not
+   * prepared, a session of either that is not session-exclusive (ANIRA_MODEL_STATEFUL or
+   * a declared State pair), a name that is no Streamed output of the upstream or no
+   * Static input of this handler, a different element count or dtype of the two tensors,
+   * host blocks or a host rate unlike the upstream's, a hop count per host block unlike
+   * the upstream's (one downstream task per upstream task: other ratios are not linked in
+   * this version), unequal explicit budgets, an upstream that already feeds two handlers.
+   * The link is made at the end of that prepare, after its warm-up pass, which runs
+   * unlinked; it is dropped when either handler is prepared again, fails a prepare or is
+   * destroyed, in either order (anira_handler_get_upstream). The contract keeps the
+   * handle, never a reference: the upstream may be destroyed before the contract. A
+   * contract file cannot carry a handler: set it on the parsed contract before prepare.
+   *
+   * @param contract A Hard contract: the downstream handler's.
+   * @param upstream The upstream handler, prepared before this contract's handler is;
+   *   NULL clears the upstream and both names.
+   * @param upstream_output The canonical name of a Streamed output of the upstream's
+   *   model config; copied. Read only with a non-NULL upstream.
+   * @param input The canonical name of a Static input of this contract's model config;
+   *   copied. Read only with a non-NULL upstream.
+   * @returns ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a NULL or empty name beside a
+   *   non-NULL upstream. A failed status throws an AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_hard_set_upstream(
+    contract: number,
+    upstream: number,
+    upstream_output: string | null,
+    input: string | null
+  ): number {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const upstream_output_ = upstream_output === null ? 0 : m.stringToUTF8OnStack(upstream_output)
+      const input_ = input === null ? 0 : m.stringToUTF8OnStack(input)
+      return checkStatus(
+        m,
+        m._anira_contract_hard_set_upstream(contract, upstream, upstream_output_, input_),
+        'anira_contract_hard_set_upstream'
       )
     } finally {
       m.stackRestore(sp)
@@ -4048,6 +4112,38 @@ export class AniraBindings {
   }
 
   /**
+   * The upstream anira_contract_hard_set_upstream set, as it was set.
+   *
+   * @param contract A Hard contract.
+   * @param upstream Receives the upstream handler, NULL when none is set.
+   * @returns What the entry writes to upstream_output, input. A failed status throws an
+   *   AniraError.
+   * Thread: [main-thread]
+   */
+  anira_contract_hard_upstream(
+    contract: number,
+    upstream: number
+  ): { upstream_output: string | null; input: string | null } {
+    const m = this.module
+    const sp = m.stackSave()
+    try {
+      const upstream_output_ = stackSlot(m)
+      const input_ = stackSlot(m)
+      checkStatus(
+        m,
+        m._anira_contract_hard_upstream(contract, upstream, upstream_output_, input_),
+        'anira_contract_hard_upstream'
+      )
+      return {
+        upstream_output: readCString(m, heap(m).HEAPU32[upstream_output_ >>> 2]),
+        input: readCString(m, heap(m).HEAPU32[input_ >>> 2]),
+      }
+    } finally {
+      m.stackRestore(sp)
+    }
+  }
+
+  /**
    * The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may
    * take, ANIRA_EDGE_UNKNOWN for no limit (even unknown edges allowed).
    *
@@ -6353,6 +6449,28 @@ export class AniraBindings {
       m,
       m._anira_handler_get_latencies(handler, count, out),
       'anira_handler_get_latencies'
+    )
+  }
+
+  /**
+   * The upstream link of the handler's last prepare (anira_contract_hard_set_upstream):
+   * the two slots, the budgets and whether the link still stands.
+   *
+   * @param handler A prepared handler.
+   * @param out Receives the row; its struct_size set by the caller
+   *   (ANIRA_UPSTREAM_INFO_INIT).
+   * @returns ANIRA_OK; ANIRA_ERROR_NOT_FOUND when the contract of the last prepare named
+   *   no upstream; ANIRA_ERROR_NOT_PREPARED before a successful prepare;
+   *   ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, or a struct_size below the
+   *   record's head (struct_size and linked). A failed status throws an AniraError.
+   * Thread: [main-thread & prepared]
+   */
+  anira_handler_get_upstream(handler: number, out: number): number {
+    const m = this.module
+    return checkStatus(
+      m,
+      m._anira_handler_get_upstream(handler, out),
+      'anira_handler_get_upstream'
     )
   }
 

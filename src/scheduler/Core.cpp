@@ -31,6 +31,7 @@
 #include "FigureKey.h"
 #include "InferenceThread.h"
 #include "SessionElement.h"
+#include "UpstreamLink.h"
 #include "Warmup.h"
 
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
@@ -1097,6 +1098,10 @@ void Core::release_loaded_locked(State& state, const std::shared_ptr<SessionElem
 }
 
 void Core::release_session(const std::shared_ptr<SessionElement>& session) {
+    // The session's upstream links go first, while both sessions of each are alive: no thread
+    // follows one into this session from here on.
+    unlink_session(session);
+
     // seq_cst: pairs with the worker's register-before-check in
     // InferenceThread::process_dequeued_inference().
     session->m_initialized.store(false, std::memory_order::seq_cst);
@@ -1290,6 +1295,10 @@ void Core::prepare_session(const std::shared_ptr<SessionElement>& session,
         }
     }
 
+    // A link is made for the sizes of a prepared session (its struct pool, its slots' bytes):
+    // whatever links the session has go before it is sized again; the handler links again.
+    unlink_session(session);
+
     // seq_cst: pairs with the worker's register-before-check in
     // InferenceThread::process_dequeued_inference().
     session->m_initialized.store(false, std::memory_order::seq_cst);
@@ -1343,15 +1352,23 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session) {
     reclaim_stale_structs(session);
     while (true) {
         if (session->m_input_driven) {
-            // Push-driven: one inference per full hop of every streamable input.
-            if (!inputs_ready(session)) { return; }
+            // Push-driven: one inference per full hop of every streamable input. A downstream
+            // task held back for a hop of this session that ended on this thread (a chunk that
+            // completed as zeros here) is dispatched before the call returns.
+            if (!inputs_ready(session)) {
+                kick_downstream(session);
+                return;
+            }
         } else {
             // Generator (no streamable input): one inference per hop of demanded reference
             // output samples. The demand is consumed before the attempt, mirroring the
             // input-driven failure path below, which consumes one hop of input and produces
             // one hop of zeros -- so the demand stays bounded even when the pool is exhausted.
             size_t const hop = session->output_hop(session->reference_slot());
-            if (session->m_pending_pull_samples < hop) { return; }
+            if (session->m_pending_pull_samples < hop) {
+                kick_downstream(session);
+                return;
+            }
             session->m_pending_pull_samples -= hop;
         }
         bool const success = pre_process(session);
@@ -1370,6 +1387,9 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session) {
             size_t dropped = 0;
             while (true) {
                 session->drop_hop();
+                // The hop counts for an upstream link too, as void: the downstream task that pairs
+                // with it gets zeros and does not wait.
+                session->drop_linked_hop();
                 ++dropped;
                 if (session->m_input_driven) {
                     if (!inputs_ready(session)) { break; }
@@ -1387,6 +1407,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session) {
                                       "filled under the miss policy",
                                       session->m_session_id,
                                       dropped);
+            kick_downstream(session);
             return;
         }
     }
@@ -1572,6 +1593,8 @@ bool Core::pre_process(const std::shared_ptr<SessionElement>& session) {
             // the first chunk of a new stream, its reset boundary (capi/processor.h).
             session->m_struct_pool[i]->m_dispatch_generation =
                 session->m_generation.load(std::memory_order::relaxed);
+            // The chunk's hop, and the upstream hop it waits for (upstream links only).
+            session->stamp_hop(*session->m_struct_pool[i]);
             const anira_status formed =
                 session->m_processor.pre_process(*session->m_struct_pool[i]);
             session->m_time_stamps.insert(session->m_time_stamps.begin(), session->m_current_queue);
@@ -1616,6 +1639,103 @@ void Core::try_dispatch_stateful(const std::shared_ptr<SessionElement>& session)
             session->release_dispatch(next->m_dispatch_epoch);
         }
     }
+}
+
+void Core::kick_downstream(const std::shared_ptr<SessionElement>& session) {
+    // The downstream session's gate makes its producer token safe on any thread: the same
+    // dispatch the driving thread runs (try_dispatch_stateful), from whichever thread ended an
+    // upstream hop. The fence orders this thread's record of the hop (UpstreamLink::record,
+    // raise_floor) before its look at the downstream's gate, the other half of the gate holder's
+    // release-then-re-check (SessionElement::try_acquire_next_dispatch): either the holder sees the
+    // hop ended, or this thread finds the gate free.
+    if (!session->has_links()) { return; }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    session->for_each_downstream([](const std::shared_ptr<SessionElement>& downstream) {
+        try_dispatch_stateful(downstream);
+    });
+}
+
+namespace {
+// Link and unlink run on control threads; two handlers of different threads may do so at once.
+std::mutex& link_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+// Waits until no thread is inside a LinkReader of the session (control thread; the sections are
+// a few atomic operations and copies long).
+void wait_for_link_readers(const SessionElement& session) {
+    while (session.m_link_readers.load(std::memory_order_seq_cst) != 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+
+// Unpublishes and frees one link. The caller holds the link mutex and a reference to one of the
+// two sessions; the other is alive too: a session drops its links before it is released.
+void drop_link(UpstreamLink* link) {
+    const std::shared_ptr<SessionElement> upstream = link->m_upstream.lock();
+    const std::shared_ptr<SessionElement> downstream = link->m_downstream.lock();
+    if (upstream != nullptr) {
+        for (std::atomic<UpstreamLink*>& slot : upstream->m_downstream_links) {
+            UpstreamLink* expected = link;
+            slot.compare_exchange_strong(expected, nullptr, std::memory_order_seq_cst);
+        }
+        wait_for_link_readers(*upstream);
+    }
+    if (downstream != nullptr) {
+        downstream->m_upstream_link.store(nullptr, std::memory_order_seq_cst);
+        wait_for_link_readers(*downstream);
+        // No thread holds the link now; a task the gate held for it is let go, unbound, by the
+        // next dispatch attempt (the driving thread's next call, at the latest).
+        downstream->m_owned_link.reset();
+    }
+}
+}  // namespace
+
+void Core::link_sessions(const std::shared_ptr<SessionElement>& upstream,
+                         const std::shared_ptr<SessionElement>& downstream,
+                         size_t output_slot,
+                         size_t input_slot) {
+    const std::scoped_lock<std::mutex> lock(link_mutex());
+    if (downstream->m_owned_link != nullptr) {
+        throw std::invalid_argument("the handler already runs after an upstream");
+    }
+    std::atomic<UpstreamLink*>* free_slot = nullptr;
+    for (std::atomic<UpstreamLink*>& slot : upstream->m_downstream_links) {
+        if (slot.load(std::memory_order_relaxed) == nullptr) {
+            free_slot = &slot;
+            break;
+        }
+    }
+    if (free_slot == nullptr) {
+        throw std::invalid_argument("the upstream handler already feeds " +
+                                    std::to_string(SessionElement::k_max_downstream) +
+                                    " handlers, the most this version links");
+    }
+    const size_t bytes = upstream->m_struct_pool.front()->output_bytes(output_slot).size();
+    // A slot per hop for every struct of both pools, twice over (UpstreamLink).
+    const size_t min_slots =
+        2 * (upstream->m_struct_pool.size() + downstream->m_struct_pool.size());
+    auto link = std::make_unique<UpstreamLink>(upstream,
+                                               downstream,
+                                               upstream->m_hops,
+                                               downstream->m_hops,
+                                               output_slot,
+                                               input_slot,
+                                               bytes,
+                                               min_slots);
+    UpstreamLink* const published = link.get();
+    downstream->m_owned_link = std::move(link);
+    downstream->m_upstream_link.store(published, std::memory_order_seq_cst);
+    free_slot->store(published, std::memory_order_seq_cst);
+}
+
+void Core::unlink_session(const std::shared_ptr<SessionElement>& session) {
+    const std::scoped_lock<std::mutex> lock(link_mutex());
+    for (std::atomic<UpstreamLink*>& slot : session->m_downstream_links) {
+        if (UpstreamLink* link = slot.load(std::memory_order_seq_cst)) { drop_link(link); }
+    }
+    if (session->m_owned_link != nullptr) { drop_link(session->m_owned_link.get()); }
 }
 
 bool Core::enqueue_inference_or_drop(
@@ -1716,6 +1836,8 @@ int64_t Core::warm_up_inference(const std::shared_ptr<SessionElement>& session, 
     chunk->m_completed_as_zeros = false;
     chunk->m_fills_after = 0;
     chunk->m_inference_ns = 0;
+    chunk->m_hop = 0;           // no hop of the stream: nothing for a downstream session
+    chunk->m_upstream_hop = 0;  // and nothing to wait for (prepare links after the pass)
     chunk->m_dispatch_generation = session->m_generation.load(std::memory_order::relaxed);
     if (session->exclusive()) {
         session->enqueue_pending_dispatch(chunk);
@@ -2001,6 +2123,11 @@ void Core::reset_session(const std::shared_ptr<SessionElement>& session) {
         // next task boundary (try_acquire_next_dispatch generation filter).
         session->discard_pending_dispatches();
     }
+
+    // Upstream links: every hop so far has ended for the downstream sessions (their tasks waiting
+    // on one go now), and the pairing of hops starts over. Nothing is allocated or awaited.
+    session->reset_links();
+    kick_downstream(session);
 }
 
 void Core::reclaim_stale_structs(const std::shared_ptr<SessionElement>& session) {

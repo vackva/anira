@@ -1762,6 +1762,19 @@ headers:
         doc: "The declared stream latency of one output under a Hard contract, in samples of that output: what anira_handler_get_latency reports for the slot and what its receive ring is primed with, REPLACING the figure anira computes (the buffer-adaptation delay, the queue term, the wait credit and the model's internal latency; docs/sphinx/latency.rst). A host that needs one figure across block sizes, or one that aligns this stream with another, sets it; every output never named keeps the computed figure. Never below the model's internal latency (anira_tensor_spec_set_latency: a stream cannot deliver before the model does). Checked at anira_handler_prepare, not here: a figure below that floor, and a name that matches no Streamed output (an input has no stream latency), are ANIRA_ERROR_CONFIG there. Set per output by canonical name, a second set of a name replacing the first. In a contract file the key is \"latencies\": {\"<name>\": samples} in the hard object."
         return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a NULL or empty name, or samples above INT32_MAX (the scheduler's per-output figure is a long: one bound on every platform)."
       - kind: function
+        name: anira_contract_hard_set_upstream
+        returns: anira_status
+        params:
+          - {type: anira_contract*, name: contract, doc: "A Hard contract: the downstream handler's."}
+          - {type: const anira_handler*, name: upstream, doc: "The upstream handler, prepared before this contract's handler is; NULL clears the upstream and both names."}
+          - {type: const char*, name: upstream_output, doc: "The canonical name of a Streamed output of the upstream's model config; copied. Read only with a non-NULL upstream."}
+          - {type: const char*, name: input, doc: "The canonical name of a Static input of this contract's model config; copied. Read only with a non-NULL upstream."}
+        thread: main-thread
+        status: promised
+        since: "0.4"
+        doc: "The upstream of a Hard contract: the handler whose inference runs before this one's, hop for hop, and the binding of one of its Streamed outputs to one Static input of this handler, by canonical name. A handler prepared under it (the downstream) dispatches each task only once the upstream's task of the same hop has ended, and anira copies that task's bound output into the task's bound input first, on the thread that lets the task go; a hop of the upstream that ended without an inference (completed as zeros, dropped, made stale by a reset) delivers zeros there, so data that must tell zeros from a result carries its own validity. The host never sets the bound input (a value it sets is overwritten) and pushes both handlers from one driver thread, the upstream first in every block. One deadline per run: under explicit budgets both contracts declare the run's budget (the time from the push to the downstream's finish, the upstream's time included), and anira refuses unequal ones; under a MEASURED budget the downstream is sized for the upstream session's budget plus its own figure. Checked at the downstream's anira_handler_prepare, ANIRA_ERROR_CONFIG naming the field upstream: an upstream that is this handler or not prepared, a session of either that is not session-exclusive (ANIRA_MODEL_STATEFUL or a declared State pair), a name that is no Streamed output of the upstream or no Static input of this handler, a different element count or dtype of the two tensors, host blocks or a host rate unlike the upstream's, a hop count per host block unlike the upstream's (one downstream task per upstream task: other ratios are not linked in this version), unequal explicit budgets, an upstream that already feeds two handlers. The link is made at the end of that prepare, after its warm-up pass, which runs unlinked; it is dropped when either handler is prepared again, fails a prepare or is destroyed, in either order (anira_handler_get_upstream). The contract keeps the handle, never a reference: the upstream may be destroyed before the contract. A contract file cannot carry a handler: set it on the parsed contract before prepare."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a NULL or empty name beside a non-NULL upstream."
+      - kind: function
         name: anira_contract_async_set_deadline
         returns: anira_status
         params:
@@ -2887,6 +2900,19 @@ headers:
         since: "0.2"
         doc: "One declared stream latency the contract names, enumerated by index in bytewise order of the canonical names, the shape of anira_contract_hard_ring_dtype."
         return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, a NULL out-parameter or an index out of range."
+      - kind: function
+        name: anira_contract_hard_upstream
+        returns: anira_status
+        params:
+          - {type: const anira_contract*, name: contract, doc: "A Hard contract."}
+          - {type: const anira_handler**, name: upstream, doc: "Receives the upstream handler, NULL when none is set."}
+          - {type: const char**, name: upstream_output, doc: "Receives the upstream output's canonical name (object-owned), NULL when none is set."}
+          - {type: const char**, name: input, doc: "Receives the bound input's canonical name (object-owned), NULL when none is set."}
+        thread: main-thread
+        status: promised
+        since: "0.4"
+        doc: "The upstream anira_contract_hard_set_upstream set, as it was set."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract; ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or out-parameter."
       - kind: function
         name: anira_contract_edge_cost
         returns: anira_edge_class
@@ -4334,6 +4360,22 @@ headers:
 
       # ---- the pipeline ------------------------------------------------------
 
+      - kind: struct
+        name: anira_upstream_info
+        tier: 2
+        doc: "What the last anira_handler_prepare linked under the contract's upstream (anira_contract_hard_set_upstream), read by anira_handler_get_upstream. Tier 2, struct_size first: min(struct_size, sizeof(anira_upstream_info)) bytes are written."
+        fields:
+          - {name: struct_size, type: uint32_t, doc: "sizeof(anira_upstream_info) of the caller's header."}
+          - {name: linked, type: anira_bool, doc: "1 while the link stands: from the end of the prepare that made it until either handler is prepared again, fails a prepare or is destroyed; 0 afterwards (the handler then runs unlinked, its bound input holding its Static value)."}
+          - {name: output_slot, type: uint32_t, doc: "The upstream's output slot the canonical name resolved to."}
+          - {name: input_slot, type: uint32_t, doc: "This handler's input slot the canonical name resolved to."}
+          - {name: reserved, type: uint32_t, doc: "0."}
+          - {name: upstream_budget_ms, type: double, doc: "The budget the upstream's session is sized for, in milliseconds, at the link."}
+          - {name: budget_ms, type: double, doc: "The budget this handler's session is sized for: the run's (the explicit budget both declare, or under a MEASURED budget the upstream's plus this handler's figure)."}
+        init:
+          name: ANIRA_UPSTREAM_INFO_INIT
+          value: "sizeof(anira_upstream_info), 0, 0, 0, 0, 0.0, 0.0"
+          doc: "An empty row with its struct_size."
       - kind: function
         name: anira_pipeline_create
         returns: anira_status
@@ -4769,6 +4811,17 @@ headers:
         doc: "The latency vector, index-aligned with the output list; valid from prepare on and not while anira_handler_prepare runs. A slot the Hard contract declared a stream latency for (anira_contract_hard_set_latency) reports that figure."
         return_doc: "ANIRA_OK; ANIRA_INCOMPLETE when out is too short (count holds the total); ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or count; ANIRA_ERROR_NOT_PREPARED before a successful prepare."
 
+      - kind: function
+        name: anira_handler_get_upstream
+        returns: anira_status
+        params:
+          - {type: const anira_handler*, name: handler, doc: "A prepared handler."}
+          - {type: anira_upstream_info*, name: out, doc: "Receives the row; its struct_size set by the caller (ANIRA_UPSTREAM_INFO_INIT)."}
+        thread: main-thread & prepared
+        status: promised
+        since: "0.4"
+        doc: "The upstream link of the handler's last prepare (anira_contract_hard_set_upstream): the two slots, the budgets and whether the link still stands."
+        return_doc: "ANIRA_OK; ANIRA_ERROR_NOT_FOUND when the contract of the last prepare named no upstream; ANIRA_ERROR_NOT_PREPARED before a successful prepare; ANIRA_ERROR_INVALID_ARGUMENT for a NULL handler or out, or a struct_size below the record's head (struct_size and linked)."
       - kind: function
         name: anira_handler_get_available_samples
         returns: anira_status

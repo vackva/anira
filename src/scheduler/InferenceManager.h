@@ -398,6 +398,8 @@ public:
      * @return The session
      */
     SessionElement& session() noexcept { return *m_session; }
+    /// The session's shared owner, for what links two sessions (Core::link_sessions).
+    const std::shared_ptr<SessionElement>& shared_session() const noexcept { return m_session; }
 
     /**
      * @brief What a missed block delivers (anira_miss_policy)

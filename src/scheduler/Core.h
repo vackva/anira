@@ -611,6 +611,45 @@ public:
     static void reset_session(const std::shared_ptr<SessionElement>& session);
 
     /**
+     * @brief Links a downstream session after an upstream session
+     * (anira_contract_hard_set_upstream)
+     *
+     * Both sessions prepared, session-exclusive and driven by one thread; the caller validated
+     * the binding (the upstream's Streamed output slot and the downstream's Static input slot
+     * have the same bytes per chunk, one downstream hop per upstream hop). From the return on,
+     * every downstream task waits for the upstream hop it pairs with and receives its bound output
+     * (UpstreamLink). Control thread; allocates the link's latch.
+     *
+     * @throws std::invalid_argument when the downstream already has an upstream or the upstream
+     *         already feeds SessionElement::k_max_downstream sessions
+     */
+    static void link_sessions(const std::shared_ptr<SessionElement>& upstream,
+                              const std::shared_ptr<SessionElement>& downstream,
+                              size_t output_slot,
+                              size_t input_slot);
+
+    /**
+     * @brief Drops every link of the session, as upstream and as downstream
+     *
+     * Unpublishes each link from both sessions, waits until no thread follows it any more and
+     * frees it. A downstream task that waited for its upstream hop is let go, its bound input
+     * untouched, by the next dispatch attempt. Run by prepare_session and release_session, so a
+     * re-prepared or released session is never linked. Control thread; blocking (a wait in 50 us
+     * steps while a reader is inside, a few atomic operations long).
+     */
+    static void unlink_session(const std::shared_ptr<SessionElement>& session);
+
+    /**
+     * @brief A dispatch attempt for every downstream session of the session, after one of its hops
+     * ended
+     *
+     * The driving thread's and the inference thread's step: each downstream session's gate holder
+     * lets its held task go when its upstream hop has ended. Wait-free (a bounded CAS and at most
+     * one enqueue per downstream session, through its producer token while holding its gate).
+     */
+    static void kick_downstream(const std::shared_ptr<SessionElement>& session);
+
+    /**
      * @brief Factory for a user-owned InferenceThread bound to the global inference queue.
      *
      * Returns a new InferenceThread whose lifecycle is fully managed by the caller.

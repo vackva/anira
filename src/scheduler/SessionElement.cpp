@@ -291,8 +291,9 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> SessionElement::try_acquire_ne
     }
     const uint64_t token = gate | k_dispatch_busy;
     while (true) {
-        std::shared_ptr<ThreadSafeStruct> next;
-        if (m_dispatch_pending.try_dequeue(next)) {
+        // A task held back for its upstream hop is the head of the queue: it goes first.
+        std::shared_ptr<ThreadSafeStruct> next = std::move(m_held_dispatch);
+        if (next != nullptr || m_dispatch_pending.try_dequeue(next)) {
             if (next->m_dispatch_generation != m_generation.load(std::memory_order_seq_cst)) {
                 // Stale entry (a wait-free reset bumped the generation after it was
                 // prepared). It was never handed to a worker, so the gate-holder owns
@@ -307,6 +308,36 @@ std::shared_ptr<SessionElement::ThreadSafeStruct> SessionElement::try_acquire_ne
                 // invariant.
                 next->m_free.store(true, std::memory_order_release);
                 continue;
+            }
+            // A downstream task goes only once its upstream hop has ended, with that hop's result
+            // in its bound input, copied here, before the caller enqueues it. Otherwise the task
+            // is held under the gate and the gate released; the re-check after the release closes
+            // the window in which the upstream's end found the gate still held (its record is
+            // sequentially consistent, as is this fence: either the re-check sees the hop ended or
+            // the thread that ended it finds the gate free and dispatches the task itself).
+            if (m_upstream_link.load(std::memory_order_relaxed) != nullptr) {
+                const LinkReader reader(*this);
+                const UpstreamLink* link = m_upstream_link.load(std::memory_order_seq_cst);
+                if (link != nullptr && !link->ended(next->m_upstream_hop)) {
+                    const uint64_t waits_for = next->m_upstream_hop;
+                    m_held_dispatch = std::move(next);
+                    release_dispatch(token);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (!link->ended(waits_for)) { return nullptr; }
+                    gate = m_stateful_dispatch_gate.load(std::memory_order_acquire);
+                    if ((gate & k_dispatch_busy) != 0 || (gate | k_dispatch_busy) != token ||
+                        !m_stateful_dispatch_gate.compare_exchange_strong(
+                            gate,
+                            token,
+                            std::memory_order_acq_rel,
+                            std::memory_order_relaxed)) {
+                        return nullptr;  // another holder took the gate and lets the task go
+                    }
+                    continue;
+                }
+                if (link != nullptr) {
+                    link->deliver(next->m_upstream_hop, next->input_bytes(link->m_input_slot));
+                }
             }
             next->m_dispatch_epoch = token;
             return next;  // keep busy; the task is now in flight
@@ -355,6 +386,11 @@ void SessionElement::discard_pending_dispatches() {
         return;
     }
     const uint64_t token = gate | k_dispatch_busy;
+    // A task held back for its upstream hop is pending too, and as stale.
+    if (m_held_dispatch != nullptr) {
+        m_held_dispatch->m_free.store(true, std::memory_order_release);
+        m_held_dispatch.reset();
+    }
     std::shared_ptr<ThreadSafeStruct> pending;
     while (m_dispatch_pending.try_dequeue(pending)) {
         // Never handed to a worker while we hold the gate — the direct-free is
@@ -390,6 +426,7 @@ void SessionElement::force_reset_dispatch_chain() {
     // entries reference structs the caller is about to rebuild or wipe.
     std::shared_ptr<ThreadSafeStruct> drained;
     while (m_dispatch_pending.try_dequeue(drained)) {}
+    m_held_dispatch.reset();
 }
 
 void SessionElement::reserve_pending_dispatch() {
@@ -430,11 +467,81 @@ void SessionElement::complete_with_zeros(
     // and frees the struct, it just yields silence for this chunk.
     thread_safe_struct->zero_outputs();
     thread_safe_struct->m_completed_as_zeros = true;  // before the done signal
+    // No result for the downstream sessions: the hop ended void (before the done signal, after
+    // which the struct is the driving thread's again).
+    record_void(*thread_safe_struct);
     if (uses_semaphore()) {
         thread_safe_struct->m_done_semaphore.release();
     } else {
         thread_safe_struct->m_done_atomic.store(true, std::memory_order::release);
     }
+}
+
+bool SessionElement::has_links() const noexcept {
+    if (m_upstream_link.load(std::memory_order_relaxed) != nullptr) { return true; }
+    return std::ranges::any_of(m_downstream_links, [](const std::atomic<UpstreamLink*>& slot) {
+        return slot.load(std::memory_order_relaxed) != nullptr;
+    });
+}
+
+void SessionElement::stamp_hop(ThreadSafeStruct& chunk) noexcept {
+    const uint64_t hop = m_hops.load(std::memory_order_relaxed) + 1;
+    m_hops.store(hop, std::memory_order_relaxed);
+    chunk.m_hop = hop;
+    chunk.m_upstream_hop = 0;
+    if (m_upstream_link.load(std::memory_order_relaxed) == nullptr) { return; }
+    const LinkReader reader(*this);
+    if (const UpstreamLink* link = m_upstream_link.load(std::memory_order_seq_cst)) {
+        chunk.m_upstream_hop = link->pair(hop);
+    }
+}
+
+void SessionElement::drop_linked_hop() noexcept {
+    const uint64_t hop = m_hops.load(std::memory_order_relaxed) + 1;
+    m_hops.store(hop, std::memory_order_relaxed);
+    if (!has_links()) { return; }
+    const LinkReader reader(*this);
+    for (std::atomic<UpstreamLink*>& slot : m_downstream_links) {
+        if (UpstreamLink* link = slot.load(std::memory_order_seq_cst)) {
+            link->record(hop, nullptr);
+        }
+    }
+}
+
+void SessionElement::record_void(const ThreadSafeStruct& chunk) noexcept {
+    if (!has_links()) { return; }
+    const LinkReader reader(*this);
+    for (std::atomic<UpstreamLink*>& slot : m_downstream_links) {
+        if (UpstreamLink* link = slot.load(std::memory_order_seq_cst)) {
+            link->record(chunk.m_hop, nullptr);
+        }
+    }
+}
+
+void SessionElement::record_result(const ThreadSafeStruct& chunk) noexcept {
+    if (!has_links()) { return; }
+    const LinkReader reader(*this);
+    for (std::atomic<UpstreamLink*>& slot : m_downstream_links) {
+        UpstreamLink* link = slot.load(std::memory_order_seq_cst);
+        if (link == nullptr) { continue; }
+        const std::span<std::byte> output = chunk.output_bytes(link->m_output_slot);
+        // A chunk that completed as zeros records no result: zeros all the same.
+        link->record(
+            chunk.m_hop,
+            chunk.m_completed_as_zeros || output.size() != link->m_bytes ? nullptr : output.data());
+    }
+}
+
+void SessionElement::reset_links() noexcept {
+    if (!has_links()) { return; }
+    const LinkReader reader(*this);
+    for (std::atomic<UpstreamLink*>& slot : m_downstream_links) {
+        if (UpstreamLink* link = slot.load(std::memory_order_seq_cst)) {
+            link->raise_floor();
+            link->anchor();
+        }
+    }
+    if (UpstreamLink* link = m_upstream_link.load(std::memory_order_seq_cst)) { link->anchor(); }
 }
 
 void SessionElement::prepare(const CustomLatencies& custom_latencies,

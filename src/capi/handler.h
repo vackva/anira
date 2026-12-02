@@ -197,6 +197,11 @@ struct anira_handler {
     /// overwritten them, so the entry skips its own get step for that block. Cleared by every
     /// multi form before its stem. Driving thread only.
     bool m_miss_fn_ran = false;
+    /// The upstream link of the last prepare (anira_contract_hard_set_upstream): its slots and
+    /// budgets, set when the link was made; whether it still stands is read from the session
+    /// (anira_handler_get_upstream). m_has_upstream: the contract of the last prepare named one.
+    bool m_has_upstream = false;
+    anira_upstream_info m_upstream_info = ANIRA_UPSTREAM_INFO_INIT;
 };
 
 // NOLINTEND(readability-identifier-naming)

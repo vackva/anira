@@ -21,6 +21,7 @@
 #include "../utils/Backoff.h"
 #include "../utils/Logger.h"
 #include "../utils/RtLatch.h"
+#include "Core.h"
 #include "InstanceWaitList.h"
 #include "SessionElement.h"
 
@@ -545,6 +546,9 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
                            session->m_generation.load(std::memory_order::seq_cst);
 
         if (stale) {
+            // The hop ended without a result for the downstream sessions (before the signal,
+            // after which the struct is the driving thread's).
+            session->record_void(*thread_safe_struct);
             if (session->uses_semaphore()) {
                 thread_safe_struct->m_done_semaphore.release();
             } else {
@@ -555,6 +559,7 @@ void InferenceThread::process_job(InferenceData& job, uint32_t instance, Instanc
                 session->release_dispatch(thread_safe_struct->m_dispatch_epoch);
                 dispatch_next_pending(session);
             }
+            Core::kick_downstream(session);
         } else if (session->m_initialized.load(std::memory_order::seq_cst)) {
             do_inference(session, thread_safe_struct, signalled, instance);
         } else {
@@ -698,6 +703,9 @@ void InferenceThread::do_inference(
     thread_safe_struct->m_inference_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                              std::chrono::steady_clock::now() - started)
                                              .count();
+    // The bound output into every downstream link, while this thread still owns the struct: after
+    // the done signal the driving thread may collect it and claim it for a later hop.
+    session->record_result(*thread_safe_struct);
     if (session->uses_semaphore()) {
         thread_safe_struct->m_done_semaphore.release();
     } else {
@@ -713,6 +721,8 @@ void InferenceThread::do_inference(
         session->release_dispatch(thread_safe_struct->m_dispatch_epoch);
         dispatch_next_pending(session);
     }
+    // A downstream task that waited for this hop goes now, from this thread.
+    Core::kick_downstream(session);
 }
 
 anira_status InferenceThread::inference(const std::shared_ptr<SessionElement>& session,

@@ -731,6 +731,52 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_latency(anira_contract
                                                                   uint32_t samples) ANIRA_NOEXCEPT;
 
 /**
+ * @brief The upstream of a Hard contract: the handler whose inference runs before this one's,
+ * hop for hop, and the binding of one of its Streamed outputs to one Static input of
+ * this handler, by canonical name. A handler prepared under it (the downstream)
+ * dispatches each task only once the upstream's task of the same hop has ended, and
+ * anira copies that task's bound output into the task's bound input first, on the thread
+ * that lets the task go; a hop of the upstream that ended without an inference
+ * (completed as zeros, dropped, made stale by a reset) delivers zeros there, so data
+ * that must tell zeros from a result carries its own validity. The host never sets the
+ * bound input (a value it sets is overwritten) and pushes both handlers from one driver
+ * thread, the upstream first in every block. One deadline per run: under explicit
+ * budgets both contracts declare the run's budget (the time from the push to the
+ * downstream's finish, the upstream's time included), and anira refuses unequal ones;
+ * under a MEASURED budget the downstream is sized for the upstream session's budget plus
+ * its own figure. Checked at the downstream's anira_handler_prepare, ANIRA_ERROR_CONFIG
+ * naming the field upstream: an upstream that is this handler or not prepared, a session
+ * of either that is not session-exclusive (ANIRA_MODEL_STATEFUL or a declared State
+ * pair), a name that is no Streamed output of the upstream or no Static input of this
+ * handler, a different element count or dtype of the two tensors, host blocks or a host
+ * rate unlike the upstream's, a hop count per host block unlike the upstream's (one
+ * downstream task per upstream task: other ratios are not linked in this version),
+ * unequal explicit budgets, an upstream that already feeds two handlers. The link is
+ * made at the end of that prepare, after its warm-up pass, which runs unlinked; it is
+ * dropped when either handler is prepared again, fails a prepare or is destroyed, in
+ * either order (anira_handler_get_upstream). The contract keeps the handle, never a
+ * reference: the upstream may be destroyed before the contract. A contract file cannot
+ * carry a handler: set it on the parsed contract before prepare.
+ * @param contract A Hard contract: the downstream handler's.
+ * @param upstream The upstream handler, prepared before this contract's handler is; NULL clears
+ *        the upstream and both names.
+ * @param upstream_output The canonical name of a Streamed output of the upstream's model
+ *        config; copied. Read only with a non-NULL upstream.
+ * @param input The canonical name of a Static input of this contract's model config; copied.
+ *        Read only with a non-NULL upstream.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
+ *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract, or a NULL or empty name beside a
+ *         non-NULL upstream.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.4
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_upstream(anira_contract* contract,
+                                                                   const anira_handler* upstream,
+                                                                   const char* upstream_output,
+                                                                   const char* input) ANIRA_NOEXCEPT;
+
+/**
  * @brief The per-job deadline of an Async contract; an absolute per-job override is the
  * deadline_ms argument of anira_handler_submit.
  * @param contract An Async contract.
@@ -2306,6 +2352,24 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_latency(const anira_contra
                                                               uint32_t index,
                                                               const char** canonical,
                                                               uint32_t* samples) ANIRA_NOEXCEPT;
+
+/**
+ * @brief The upstream anira_contract_hard_set_upstream set, as it was set.
+ * @param contract A Hard contract.
+ * @param upstream Receives the upstream handler, NULL when none is set.
+ * @param upstream_output Receives the upstream output's canonical name (object-owned), NULL
+ *        when none is set.
+ * @param input Receives the bound input's canonical name (object-owned), NULL when none is set.
+ * @return ANIRA_OK; ANIRA_ERROR_WRONG_CONTRACT on an Async contract;
+ *         ANIRA_ERROR_INVALID_ARGUMENT for a NULL contract or out-parameter.
+ * @par Thread contract
+ * [main-thread]
+ * @since ABI 0.4
+ */
+ANIRA_API anira_status ANIRA_CALL anira_contract_hard_upstream(const anira_contract* contract,
+                                                               const anira_handler** upstream,
+                                                               const char** upstream_output,
+                                                               const char** input) ANIRA_NOEXCEPT;
 
 /**
  * @brief The edge cost anira_contract_set_edge_cost stored: the worst edge class a plan may
