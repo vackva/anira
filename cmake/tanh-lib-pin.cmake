@@ -12,6 +12,9 @@
 include_guard(GLOBAL)
 
 set(ANIRA_TANH_LIB_REPOSITORY https://github.com/tanh-lab/tanh-lib.git)
+# main at tanh-lab/tanh-lib#158 (v0.6.0-93). Needed since #158: ThreadOptions::m_realtime
+# (RealtimeConstraint), through which the pool's inference threads ask for the Mach
+# time-constraint policy on Apple platforms (scheduler/InferenceThread.cpp).
 # v0.5.0 (tanh-lab/tanh-lib#84). Needed since v0.5.0: tanh_add_core_library in
 # cmake/core-library.cmake and the inline ABI namespace (thl::inline THL_ABI_NAMESPACE), through
 # which CMakeLists.txt builds anira_tanh_core in thl::anira. Needed since v0.4.0: the strided
@@ -19,4 +22,4 @@ set(ANIRA_TANH_LIB_REPOSITORY https://github.com/tanh-lab/tanh-lib.git)
 # that anira_ring forwards to. Needed since v0.3.0: the logger carriers (tanh-lab/tanh-lib#37:
 # platform identity, per-record flags, the drop count on the record) and the compiled log
 # ceiling (#38). tanh-tooling v0.3.0, the same tooling tag this tree pins.
-set(ANIRA_TANH_LIB_COMMIT a62f61649edcb6666de041830d1ef97c7f02e17f)
+set(ANIRA_TANH_LIB_COMMIT e2f7522085dde6d5a6aeefcedc816a307e89aff9)
