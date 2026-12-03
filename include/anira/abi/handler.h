@@ -423,8 +423,9 @@ typedef struct anira_upstream_info {
      */
     double upstream_budget_ms;
     /**
-     * The budget this handler's session is sized for: the run's (the explicit budget both
-     * declare, or under a MEASURED budget the upstream's plus this handler's figure).
+     * The budget this handler's session is sized for: the run's (the explicit budget this
+     * handler declares, which the upstream's does not exceed, or under a MEASURED budget the
+     * upstream's plus this handler's figure).
      */
     double budget_ms;
 } anira_upstream_info;

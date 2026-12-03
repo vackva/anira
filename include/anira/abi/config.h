@@ -741,22 +741,26 @@ ANIRA_API anira_status ANIRA_CALL anira_contract_hard_set_latency(anira_contract
  * that must tell zeros from a result carries its own validity. The host never sets the
  * bound input (a value it sets is overwritten) and pushes both handlers from one driver
  * thread, the upstream first in every block. One deadline per run: under explicit
- * budgets both contracts declare the run's budget (the time from the push to the
- * downstream's finish, the upstream's time included), and anira refuses unequal ones;
- * under a MEASURED budget the downstream is sized for the upstream session's budget plus
- * its own figure. Checked at the downstream's anira_handler_prepare, ANIRA_ERROR_CONFIG
+ * budgets the downstream's contract declares the run's budget (the time from the push to
+ * the downstream's finish, the upstream's time included) and the upstream's declares the
+ * same budget or a shorter one of its own, which anira never lets exceed the run's: with
+ * a shorter one the upstream's outputs reach the host at its own, shorter latency, and
+ * the downstream still receives every upstream task's output, a late one included; under
+ * a MEASURED budget the downstream is sized for the upstream session's budget plus its
+ * own figure. Checked at the downstream's anira_handler_prepare, ANIRA_ERROR_CONFIG
  * naming the field upstream: an upstream that is this handler or not prepared, a session
  * of either that is not session-exclusive (ANIRA_MODEL_STATEFUL or a declared State
  * pair), a name that is no Streamed output of the upstream or no Static input of this
  * handler, a different element count or dtype of the two tensors, host blocks or a host
  * rate unlike the upstream's, a hop count per host block unlike the upstream's (one
- * downstream task per upstream task: other ratios are not linked in this version),
- * unequal explicit budgets, an upstream that already feeds two handlers. The link is
- * made at the end of that prepare, after its warm-up pass, which runs unlinked; it is
- * dropped when either handler is prepared again, fails a prepare or is destroyed, in
- * either order (anira_handler_get_upstream). The contract keeps the handle, never a
- * reference: the upstream may be destroyed before the contract. A contract file cannot
- * carry a handler: set it on the parsed contract before prepare.
+ * downstream task per upstream task: other ratios are not linked in this version), an
+ * explicit budget of the upstream above this handler's, an upstream that already feeds
+ * two handlers. The link is made at the end of that prepare, after its warm-up pass,
+ * which runs unlinked; it is dropped when either handler is prepared again, fails a
+ * prepare or is destroyed, in either order (anira_handler_get_upstream). The contract
+ * keeps the handle, never a reference: the upstream may be destroyed before the
+ * contract. A contract file cannot carry a handler: set it on the parsed contract before
+ * prepare.
  * @param contract A Hard contract: the downstream handler's.
  * @param upstream The upstream handler, prepared before this contract's handler is; NULL clears
  *        the upstream and both names.

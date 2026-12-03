@@ -2131,8 +2131,8 @@ struct UpstreamBinding {
     uint32_t m_output_slot = 0;
     uint32_t m_input_slot = 0;
     /// Added to this session's sizing budget: the upstream session's under a MEASURED budget of
-    /// this handler (the run's time is both figures), 0 under an explicit one (both declare the
-    /// run's budget).
+    /// this handler (the run's time is both figures), 0 under an explicit one (this handler
+    /// declares the run's budget, the upstream's time included).
     double m_added_ms = 0.0;
 };
 
@@ -2207,14 +2207,16 @@ UpstreamBinding resolve_upstream(const anira_handler& handler,
             "link needs one task of this handler per task of the upstream (other ratios are not "
             "linked in this version)");
     }
-    // One deadline per run.
+    // One deadline per run: this handler's budget is the run's, the upstream's time included, so
+    // the upstream's own budget is the same or shorter (its outputs then reach the host at its
+    // own, shorter latency), never longer.
     const double upstream_ms = upstream.m_manager->shared_session()->m_budget_ms;
     if (hard.m_budget == ANIRA_BUDGET_EXPLICIT &&
         upstream_hard->m_budget == ANIRA_BUDGET_EXPLICIT &&
-        std::abs(hard.m_budget_ms - upstream_hard->m_budget_ms) > 1e-9) {
-        refuse("the explicit budgets differ (" + std::to_string(upstream_hard->m_budget_ms) +
-               " ms upstream, " + std::to_string(hard.m_budget_ms) +
-               " ms here); both declare the run's budget");
+        upstream_hard->m_budget_ms > hard.m_budget_ms + 1e-9) {
+        refuse("the upstream's explicit budget (" + std::to_string(upstream_hard->m_budget_ms) +
+               " ms) is above this handler's (" + std::to_string(hard.m_budget_ms) +
+               " ms), which is the run's budget and includes the upstream's time");
     }
     binding.m_upstream = &upstream;
     binding.m_output_slot = static_cast<uint32_t>(output);
