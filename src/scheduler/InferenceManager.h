@@ -597,12 +597,18 @@ private:
      * @param bypass_inputs The inputs of a process call (the BYPASS source); the manager's
      * empty inputs in a pop
      * @param bypass_num_input Their sample counts (all 0 in a pop)
+     * @param wait_until A waiting form's deadline (nullptr: a form that never waits): the
+     * catch-up waits for the chunks it makes room for up to it, as the form's own wait did
+     * @param outcome A waiting form's outcome (given with wait_until), set to NoThread when the
+     * catch-up's wait found no inference thread; after a NoThread the catch-up only collects
      * @return num_samples: the delivered counts
      */
     size_t* process_output(const anira_tensor* outputs,
                            size_t* num_samples,
                            const anira_tensor* bypass_inputs,
-                           const size_t* bypass_num_input);
+                           const size_t* bypass_num_input,
+                           const std::chrono::steady_clock::time_point* wait_until = nullptr,
+                           Core::WaitOutcome* outcome = nullptr);
 
     /**
      * @brief Delivers the held block of one streamed output (ANIRA_MISS_HOLD_LAST)

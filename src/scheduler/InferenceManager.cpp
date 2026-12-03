@@ -360,7 +360,12 @@ const size_t* InferenceManager::process_wait(const anira_tensor* inputs,
             ? std::chrono::steady_clock::time_point::max()
             : std::chrono::steady_clock::now() + budget;
     outcome = Core::new_data_request(m_session, deadline);
-    return process_output(outputs, m_output_counts.data(), inputs, m_input_counts.data());
+    return process_output(outputs,
+                          m_output_counts.data(),
+                          inputs,
+                          m_input_counts.data(),
+                          &deadline,
+                          &outcome);
 }
 
 const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
@@ -378,7 +383,9 @@ const size_t* InferenceManager::pop_data_wait(const anira_tensor* outputs,
     return process_output(outputs,
                           m_output_counts.data(),
                           m_empty_inputs.data(),
-                          m_input_counts.data());
+                          m_input_counts.data(),
+                          &deadline,
+                          &outcome);
 }
 
 const size_t* InferenceManager::process(const anira_tensor* inputs, const anira_tensor* outputs) {
@@ -528,7 +535,9 @@ void InferenceManager::process_input(const anira_tensor* inputs, size_t* num_sam
 size_t* InferenceManager::process_output(const anira_tensor* outputs,
                                          size_t* num_samples,
                                          const anira_tensor* bypass_inputs,
-                                         const size_t* bypass_num_input) {
+                                         const size_t* bypass_num_input,
+                                         const std::chrono::steady_clock::time_point* wait_until,
+                                         Core::WaitOutcome* outcome) {
     const size_t num_outputs = m_session->num_outputs();
     m_last_missed = false;
     // Before anything moves: an output whose dtype is not the slot's is zero-filled at its
@@ -572,7 +581,20 @@ size_t* InferenceManager::process_output(const anira_tensor* outputs,
                                       i);
         }
         if (discarded == 0) { break; }
-        static_cast<void>(Core::collect_completed(m_session));
+        // A waiting form waits for what the discards made room for, up to its own deadline:
+        // its wait returned as soon as the rings were full, and full of the late samples just
+        // discarded, so the block it waits for had not been waited for. Its outcome stays,
+        // unless this wait found no inference thread (the form's refusal); once none was found,
+        // nothing is waited for any more.
+        const bool no_thread = outcome != nullptr && *outcome == Core::WaitOutcome::NoThread;
+        if (wait_until != nullptr && !no_thread) {
+            if (Core::new_data_request(m_session, *wait_until) == Core::WaitOutcome::NoThread &&
+                outcome != nullptr) {
+                *outcome = Core::WaitOutcome::NoThread;
+            }
+        } else {
+            static_cast<void>(Core::collect_completed(m_session));
+        }
     }
     bool enough_samples = true;
     for (size_t i = 0; i < num_outputs; ++i) {
