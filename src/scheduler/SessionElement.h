@@ -756,6 +756,16 @@ public:
     /// A reset of the session (driving thread, after the generation bump): every hop so far has
     /// ended for the downstream sessions, and the pairing of hops starts over on every link.
     void reset_links() noexcept;
+    /// The end of a push of a downstream session (driving thread, Core::new_data_submitted): when
+    /// its hop count and its upstream's no longer pair as the link was anchored
+    /// (UpstreamLink::lag: the host skipped a push of one of the two, or pushed the downstream
+    /// first), its tasks receive another hop's result or zeros from here on, until the pairing is
+    /// anchored again (a reset of either session at host blocks of whole hops, else of both).
+    /// That is latched as ANIRA_ERROR_INVALID_STATE in the handler's rt_error (recorded again on
+    /// every push while the counts stay apart) and logged once per re-arm of that latch, that is
+    /// per reset or prepare of this (the downstream's) handler, through the real-time queue.
+    /// Wait-free.
+    void check_upstream_pairing() noexcept;
     /// The downstream sessions, for a dispatch attempt after an upstream task ended: calls
     /// `kick(session)` for every one that is still alive, inside a reader section.
     template <class Kick>

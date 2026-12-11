@@ -1357,6 +1357,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session) {
             // completed as zeros here) is dispatched before the call returns.
             if (!inputs_ready(session)) {
                 kick_downstream(session);
+                session->check_upstream_pairing();
                 return;
             }
         } else {
@@ -1408,6 +1409,7 @@ void Core::new_data_submitted(const std::shared_ptr<SessionElement>& session) {
                                       session->m_session_id,
                                       dropped);
             kick_downstream(session);
+            session->check_upstream_pairing();
             return;
         }
     }
@@ -2124,10 +2126,16 @@ void Core::reset_session(const std::shared_ptr<SessionElement>& session) {
         session->discard_pending_dispatches();
     }
 
-    // Upstream links: every hop so far has ended for the downstream sessions (their tasks waiting
-    // on one go now), and the pairing of hops starts over. Nothing is allocated or awaited.
+    // Upstream links: every hop so far has ended for the downstream sessions, and the pairing of
+    // hops starts over. Atomic stores alone: nothing is allocated, awaited or enqueued. A
+    // downstream task held for one of these hops is not dispatched from here (that would be an
+    // enqueue, and with a parked pool thread a system call, on the audio thread); it goes at the
+    // next dispatch attempt of its own session, which every push and every pop of the downstream
+    // makes (collect_completed), or at the upstream's next push (kick_downstream at the end of
+    // new_data_submitted), or when the upstream's task of that hop ends on its inference thread
+    // (kick_downstream). A reset of the downstream discards it instead
+    // (discard_pending_dispatches, or the generation filter when the gate is busy).
     session->reset_links();
-    kick_downstream(session);
 }
 
 void Core::reclaim_stale_structs(const std::shared_ptr<SessionElement>& session) {

@@ -532,6 +532,23 @@ void SessionElement::record_result(const ThreadSafeStruct& chunk) noexcept {
     }
 }
 
+void SessionElement::check_upstream_pairing() noexcept {
+    if (!m_input_driven || m_upstream_link.load(std::memory_order_relaxed) == nullptr) { return; }
+    const LinkReader reader(*this);
+    const UpstreamLink* link = m_upstream_link.load(std::memory_order_seq_cst);
+    if (link == nullptr) { return; }
+    const int64_t lag = link->lag();
+    if (lag != 0 && m_rt->record(ANIRA_ERROR_INVALID_STATE)) {
+        ANIRA_LOG_RT_ERROR(log_group::k_scheduler,
+                           "session %d runs after an upstream session, and after this push their "
+                           "hops are %lld apart: a push of one of the two was skipped, or the "
+                           "downstream was pushed first; its inferences receive another hop's "
+                           "result or zeros until either session is reset",
+                           m_session_id,
+                           static_cast<long long>(lag));
+    }
+}
+
 void SessionElement::reset_links() noexcept {
     if (!has_links()) { return; }
     const LinkReader reader(*this);
