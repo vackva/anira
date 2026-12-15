@@ -1532,6 +1532,10 @@ Core::WaitOutcome Core::new_data_request(const std::shared_ptr<SessionElement>& 
                         return WaitOutcome::NoThread;
                     }
                     if (!forever && std::chrono::steady_clock::now() >= wait_until) { break; }
+                    // The chain can stall after this call's first kick, behind a refused hand-on
+                    // (InferenceThread::dispatch_next_pending), and the driving thread submits
+                    // nothing while it waits here: kick it on every poll, as the warm-up does.
+                    try_dispatch_stateful(session);
                     std::this_thread::sleep_for(k_poll);
                     done = next.m_done_atomic.exchange(false, std::memory_order::acquire);
                 }

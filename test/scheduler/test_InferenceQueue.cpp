@@ -8,6 +8,7 @@
 #include <anira/abi/thread.h>
 #include <concurrentqueue.h>
 
+#include <algorithm>
 #include <anira/anira.hpp>
 #include <array>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "../abi/float_face.h"
 #include "../abi/handler_support.h"
 #include "../support/log_record_collector.h"
 #include "gtest/gtest.h"
@@ -550,4 +552,130 @@ TEST(InferenceQueue, AChunkAQueueHasNoRoomForIsADroppedHop) {
     }
     EXPECT_EQ(anira_handler_rt_error(handler.m_handler), ANIRA_ERROR_CAPACITY);
     EXPECT_GT(parked, pool) << "the pending queue held fewer entries than the struct pool";
+}
+
+// ---- a waiting pop behind a stalled dispatch chain ---------------------------------------------
+
+namespace {
+
+/// Waits until `done` holds, at most `bound`; false at the bound.
+template <typename Done>
+bool wait_until(Done done, std::chrono::steady_clock::duration bound) {
+    const auto deadline = std::chrono::steady_clock::now() + bound;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > deadline) { return false; }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return true;
+}
+
+}  // namespace
+
+// A refused hand-on (InferenceThread::dispatch_next_pending: the queue had no room for the task it
+// claimed, which completes as zeros) leaves the exclusive session's next task pending, with
+// nothing in flight and the gate free: only a later dispatch attempt sends it. The driving thread
+// submits nothing while a pop waits, so a pop without limit whose one kick, at its start, had found
+// the gate held waited forever (an offline render hung there). Built white-box: the test holds the
+// gate as a task in flight would, refuses the first hop's hand-on itself and lets the gate go once
+// the pop has collected that hop, with the second hop pending. Past its bound the watchdog
+// completes the stalled hop as zeros, so the pop returns and the test fails instead of hanging.
+TEST(InferenceQueue, AWaitingPopSendsTheTaskARefusedHandOnLeftPending) {
+    constexpr int64_t k_hop = 64;
+    constexpr uint32_t k_block = 2 * k_hop;
+    anira_test::GateEngine engine;  // the pass-through
+    const anira_test::Context context(1);
+    anira_test::Handler handler(context,
+                                hop_model(k_hop, 1, /*stateful=*/true),
+                                {},
+                                {},
+                                engine.engine());
+    const anira_test::DestroyFirst destroy_first(handler, &engine);
+    ASSERT_EQ(handler.prepare(anira_test::explicit_contract(k_block,
+                                                            anira_test::k_rate,
+                                                            ANIRA_MISS_ZEROS,
+                                                            0.0,
+                                                            /*budget_ms=*/0.5)),
+              ANIRA_OK)
+        << handler.m_err.message;
+    const std::shared_ptr<SessionElement> session = anira_test::session_of(handler.m_handler);
+    ASSERT_NE(session, nullptr);
+    ASSERT_FALSE(session->uses_semaphore()) << "a wait ratio of 0 polls the done flag";
+
+    // The latency's zeros first, so that the pop below needs both hops.
+    std::vector<float> out(k_block, -1.0F);
+    const std::array<float*, 1> out_channels{out.data()};
+    for (size_t left = anira_handler_get_latency(handler.m_handler, 0); left > 0;) {
+        const size_t count = std::min<size_t>(left, k_block);
+        const anira_tensor primed = anira_test::planar_f32(out_channels.data(), 1, count);
+        size_t got = 0;
+        ASSERT_EQ(anira_handler_pop_data(handler.m_handler, &primed, 0, &got), ANIRA_OK);
+        ASSERT_EQ(got, count);
+        left -= count;
+    }
+
+    // The gate, held as by a task in flight (let go at scope exit, should an assertion end the
+    // test first): the push parks both hops, and the pop's kick finds it held.
+    uint64_t gate = session->m_stateful_dispatch_gate.load();
+    ASSERT_EQ(gate & SessionElement::k_dispatch_busy, 0U);
+    ASSERT_TRUE(session->m_stateful_dispatch_gate.compare_exchange_strong(
+        gate,
+        gate | SessionElement::k_dispatch_busy));
+    const uint64_t token = gate | SessionElement::k_dispatch_busy;
+    struct Hold {
+        ~Hold() {
+            if (m_held) { m_session->release_dispatch(m_token); }
+        }
+        SessionElement* m_session;
+        uint64_t m_token;
+        bool m_held = true;
+    } hold{session.get(), token};
+    std::vector<float> in(k_block);
+    for (size_t i = 0; i < in.size(); ++i) { in[i] = static_cast<float>(i + 1); }
+    const std::array<const float*, 1> in_channels{in.data()};
+    const anira_tensor input = anira_test::planar_f32(in_channels.data(), 1, k_block);
+    ASSERT_EQ(anira_handler_push_data(handler.m_handler, &input, 0), ANIRA_OK);
+    // The first hop's hand-on refused as dispatch_next_pending refuses it: a dropped hop.
+    std::shared_ptr<SessionElement::ThreadSafeStruct> refused;
+    ASSERT_TRUE(session->m_dispatch_pending.try_dequeue(refused));
+    ASSERT_EQ(session->m_dispatch_pending.size_approx(), 1U) << "the second hop is not pending";
+    static_cast<void>(session->m_rt->record_drop());
+    session->complete_with_zeros(refused);
+
+    std::fill(out.begin(), out.end(), -1.0F);
+    std::atomic<bool> returned{false};
+    anira_status status = ANIRA_OK;
+    size_t delivered = 0;
+    std::thread driver([&] {
+        const anira_tensor output = anira_test::planar_f32(out_channels.data(), 1, k_block);
+        status = anira_handler_pop_data_wait(handler.m_handler,
+                                             &output,
+                                             0,
+                                             &delivered,
+                                             ANIRA_WAIT_FOREVER);
+        returned.store(true);
+    });
+    // The pop collected the dropped hop: it is past its kick and waits for the second hop.
+    const bool collected = wait_until([&] { return refused->m_free.load(); },
+                                      std::chrono::seconds(anira_test::k_wait_s));
+    hold.m_held = false;
+    session->release_dispatch(token);  // the second hop pending, nothing in flight, the gate free
+    const bool sent =
+        wait_until([&] { return returned.load(); }, std::chrono::seconds(anira_test::k_wait_s));
+    if (!sent) {
+        // The watchdog: the stalled hop completes as zeros, so the pop returns.
+        if (const auto stalled = session->try_acquire_next_dispatch()) {
+            session->complete_with_zeros(stalled);
+            session->release_dispatch(stalled->m_dispatch_epoch);
+        }
+    }
+    driver.join();
+    EXPECT_TRUE(collected) << "the pop did not collect the dropped hop";
+    ASSERT_TRUE(sent) << "the waiting pop did not send the pending hop: it waits forever";
+    EXPECT_EQ(status, ANIRA_OK);
+    ASSERT_EQ(delivered, k_block);
+    EXPECT_EQ(engine.m_calls.load(), 1) << "the second hop did not run";
+    for (size_t i = 0; i < k_block; ++i) {
+        const float expected = i < static_cast<size_t>(k_hop) ? 0.0F : in[i];
+        ASSERT_EQ(out[i], expected) << "sample " << i;
+    }
 }
